@@ -3455,8 +3455,12 @@ test("snapshot defaults to the viewport, reports its source, and validates optio
     );
 
     await assert.rejects(
-      () => page.snapshot({ diff: true }),
-      /page\.snapshot received unknown option: diff/,
+      () => page.snapshot({ unknownFlag: true }),
+      /page\.snapshot received unknown option: unknownFlag/,
+    );
+    await assert.rejects(
+      () => page.snapshot({ diff: "yes" }),
+      /diff.*boolean/i,
     );
   });
 });
@@ -9660,5 +9664,106 @@ test("Page.goto suggests switching sources after repeated timeouts to the same h
         return true;
       },
     );
+  });
+});
+
+test("Page.snapshot({ diff: true }) persists baselines across rounds, strips diff from native options, and resets on navigation", async () => {
+  await withFixture(async (fixture) => {
+    const ledger = new PageLedgerStore({ rootDir: fixture.rootDir });
+    const nativeSnapshotOptions = [];
+    let variant = "initial";
+    const snapshotStub = async (opts) => {
+      nativeSnapshotOptions.push(opts);
+      if (variant === "initial") {
+        return {
+          content: [
+            "root",
+            "  navigation",
+            '    link "Dashboard" [ref=1]',
+            '    link "Billing" [ref=2]',
+            '    link "Team" [ref=3]',
+            '    link "API Keys" [ref=4]',
+            "  main",
+            '    button "Submit" [ref=5]',
+          ].join("\n"),
+          refs: [
+            { refId: 1, backendNodeId: 101, role: "link", name: "Dashboard" },
+            { refId: 2, backendNodeId: 102, role: "link", name: "Billing" },
+            { refId: 3, backendNodeId: 103, role: "link", name: "Team" },
+            { refId: 4, backendNodeId: 104, role: "link", name: "API Keys" },
+            { refId: 5, backendNodeId: 105, role: "button", name: "Submit" },
+          ],
+        };
+      }
+      if (variant === "updated") {
+        return {
+          content: [
+            "root",
+            "  navigation",
+            '    link "Dashboard" [ref=1]',
+            '    link "Billing" [ref=2]',
+            '    link "Team" [ref=3]',
+            '    link "API Keys" [ref=4]',
+            "  main",
+            '    button "Submit" [ref=5]',
+            '    alert "Saved!" [ref=6]',
+          ].join("\n"),
+          refs: [
+            { refId: 1, backendNodeId: 101, role: "link", name: "Dashboard" },
+            { refId: 2, backendNodeId: 102, role: "link", name: "Billing" },
+            { refId: 3, backendNodeId: 103, role: "link", name: "Team" },
+            { refId: 4, backendNodeId: 104, role: "link", name: "API Keys" },
+            { refId: 5, backendNodeId: 105, role: "button", name: "Submit" },
+            { refId: 6, backendNodeId: 106, role: "alert", name: "Saved!" },
+          ],
+        };
+      }
+      return {
+        content: 'root\n  heading "Next Page"\n  button "Done" [ref=1]',
+        refs: [{ refId: 1, backendNodeId: 201, role: "button", name: "Done" }],
+      };
+    };
+
+    const round1 = taskForRound(fixture, "round-1", {
+      ledger,
+      snapshot: snapshotStub,
+    });
+    const page1 = await openTestPage(round1, "https://example.test/app");
+    const baseline = await page1.snapshot();
+    assert.match(baseline, /link "Dashboard"/);
+
+    variant = "updated";
+    const round2 = taskForRound(fixture, "round-2", {
+      ledger,
+      snapshot: snapshotStub,
+    });
+    const diffed = await round2.page(page1.label).snapshot({ diff: true });
+    assert.match(diffed, /\[diff: changes since previous snapshot\]/);
+    assert.match(diffed, /\.\.\. \(5 unchanged nodes\)/);
+    assert.match(diffed, /\+ alert "Saved!" \[ref=6\]/);
+    assert.doesNotMatch(diffed, /link "Dashboard"/);
+    assert.equal("diff" in nativeSnapshotOptions.at(-1), false);
+
+    // Repeating with no changes returns a single unchanged marker.
+    const unchanged = await round2.page(page1.label).snapshot({ diff: true });
+    assert.match(unchanged, /\[diff: unchanged since previous snapshot\]/);
+
+    // Switching scope resets the baseline cleanly.
+    const fullScope = await round2
+      .page(page1.label)
+      .snapshot({ scope: "full_page", diff: true });
+    assert.match(fullScope, /\[diff: full baseline\]/);
+
+    // Replacing almost the whole tree falls back to a full snapshot.
+    variant = "navigated";
+    await round2.page(page1.label).goto("https://example.test/next");
+    const afterNav = await round2
+      .page(page1.label)
+      .snapshot({ scope: "full_page", diff: true });
+    assert.match(
+      afterNav,
+      /\[diff: full (?:baseline|snapshot \(>85% changed\))\]/,
+    );
+    assert.match(afterNav, /heading "Next Page"/);
   });
 });

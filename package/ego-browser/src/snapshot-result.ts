@@ -41,6 +41,276 @@ type SnapshotFrameContext = {
   frameProvenance?: "page" | "frame" | "unknown";
 };
 
+export type SnapshotDiffResult = {
+  changed: boolean;
+  fallbackToFull: boolean;
+  content: string;
+};
+
+type IndexedSnapshotNode = {
+  text: string;
+  key: string;
+  signature: string;
+  size: number;
+  children: IndexedSnapshotNode[];
+};
+
+const DIFF_FALLBACK_RATIO = 0.85;
+
+/**
+ * Compute a tree-aware diff between two 2-space indented snapshots so agents
+ * read only added, modified, or removed subtrees while preserving ancestor
+ * context and actionable `@ref` / `loc=` lines.
+ */
+export function diffSnapshotContent(
+  previous: string,
+  current: string,
+): SnapshotDiffResult {
+  if (previous === current) {
+    return { changed: false, fallbackToFull: false, content: "" };
+  }
+  const prevRoots = parseSnapshotForest(previous);
+  const currRoots = parseSnapshotForest(current);
+  if (!prevRoots || !currRoots) {
+    return { changed: true, fallbackToFull: true, content: current };
+  }
+
+  const lines: string[] = [];
+  diffNodeList(prevRoots, currRoots, 0, lines);
+  if (lines.length === 0) {
+    return { changed: false, fallbackToFull: false, content: "" };
+  }
+
+  const newline = current.includes("\r\n") ? "\r\n" : "\n";
+  const diffText =
+    lines.join(newline) + (current.endsWith(newline) ? newline : "");
+  if (
+    current.length > 0 &&
+    diffText.length >= current.length * DIFF_FALLBACK_RATIO
+  ) {
+    return { changed: true, fallbackToFull: true, content: current };
+  }
+  return { changed: true, fallbackToFull: false, content: diffText };
+}
+
+function parseSnapshotForest(content: string): IndexedSnapshotNode[] | null {
+  if (typeof content !== "string") return null;
+  const rawLines = content
+    .split(/\r?\n/)
+    .filter((line) => line.trim().length > 0);
+  if (rawLines.length === 0) return [];
+
+  const roots: SnapshotTreeNode[] = [];
+  const stack: Array<{ indent: number; node: SnapshotTreeNode }> = [];
+  for (const line of rawLines) {
+    const indent = line.length - line.trimStart().length;
+    if (indent % 2 !== 0) return null;
+    const node: SnapshotTreeNode = { text: line.trim(), children: [] };
+    while (stack.length && stack.at(-1)!.indent >= indent) stack.pop();
+    if (stack.length) stack.at(-1)!.node.children.push(node);
+    else roots.push(node);
+    stack.push({ indent, node });
+  }
+  return roots.map(indexSnapshotNode);
+}
+
+function indexSnapshotNode(node: SnapshotTreeNode): IndexedSnapshotNode {
+  const children = node.children.map(indexSnapshotNode);
+  let size = 1;
+  for (const child of children) size += child.size;
+  const signature =
+    children.length === 0
+      ? node.text
+      : `${node.text}\x00(${children.map((child) => child.signature).join("\x01")})`;
+  return {
+    text: node.text,
+    key: snapshotNodeIdentityKey(node.text),
+    signature,
+    size,
+    children,
+  };
+}
+
+function snapshotNodeIdentityKey(text: string): string {
+  const refMatch = text.match(/\[ref=(\d+)/);
+  if (refMatch) return `ref:${refMatch[1]}`;
+  return `txt:${text.replace(/\s+\[[^\]]*\]$/, "")}`;
+}
+
+function diffNodeList(
+  prev: IndexedSnapshotNode[],
+  curr: IndexedSnapshotNode[],
+  depth: number,
+  out: string[],
+): void {
+  const anchors = matchBySignature(prev, curr);
+  let pi = 0;
+  let ci = 0;
+  let unchangedNodes = 0;
+
+  const flushUnchanged = () => {
+    if (unchangedNodes <= 0) return;
+    const pad = "  ".repeat(depth);
+    out.push(
+      `${pad}... (${unchangedNodes} unchanged ${unchangedNodes === 1 ? "node" : "nodes"})`,
+    );
+    unchangedNodes = 0;
+  };
+
+  for (const [ap, ac] of anchors) {
+    if (pi < ap || ci < ac) {
+      flushUnchanged();
+      diffGap(prev.slice(pi, ap), curr.slice(ci, ac), depth, out);
+    }
+    unchangedNodes += curr[ac].size;
+    pi = ap + 1;
+    ci = ac + 1;
+  }
+
+  if (pi < prev.length || ci < curr.length) {
+    flushUnchanged();
+    diffGap(prev.slice(pi), curr.slice(ci), depth, out);
+  } else {
+    flushUnchanged();
+  }
+}
+
+function matchBySignature(
+  prev: IndexedSnapshotNode[],
+  curr: IndexedSnapshotNode[],
+): Array<[number, number]> {
+  let start = 0;
+  while (
+    start < prev.length &&
+    start < curr.length &&
+    prev[start].signature === curr[start].signature
+  ) {
+    start += 1;
+  }
+  let endP = prev.length;
+  let endC = curr.length;
+  while (
+    endP > start &&
+    endC > start &&
+    prev[endP - 1].signature === curr[endC - 1].signature
+  ) {
+    endP -= 1;
+    endC -= 1;
+  }
+
+  const anchors: Array<[number, number]> = [];
+  for (let i = 0; i < start; i += 1) anchors.push([i, i]);
+
+  const midP = prev.slice(start, endP);
+  const midC = curr.slice(start, endC);
+  if (midP.length > 0 && midC.length > 0) {
+    const dp: number[][] = Array.from({ length: midP.length + 1 }, () =>
+      new Array(midC.length + 1).fill(0),
+    );
+    for (let i = midP.length - 1; i >= 0; i -= 1) {
+      for (let j = midC.length - 1; j >= 0; j -= 1) {
+        if (midP[i].signature === midC[j].signature) {
+          dp[i][j] = dp[i + 1][j + 1] + 1;
+        } else {
+          dp[i][j] = Math.max(dp[i + 1][j], dp[i][j + 1]);
+        }
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < midP.length && j < midC.length) {
+      if (midP[i].signature === midC[j].signature) {
+        anchors.push([start + i, start + j]);
+        i += 1;
+        j += 1;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        i += 1;
+      } else {
+        j += 1;
+      }
+    }
+  }
+
+  for (let k = 0; k < prev.length - endP; k += 1) {
+    anchors.push([endP + k, endC + k]);
+  }
+  return anchors;
+}
+
+function diffGap(
+  prev: IndexedSnapshotNode[],
+  curr: IndexedSnapshotNode[],
+  depth: number,
+  out: string[],
+): void {
+  const pad = "  ".repeat(depth);
+  let pi = 0;
+  let ci = 0;
+  while (pi < prev.length && ci < curr.length) {
+    const p = prev[pi];
+    const c = curr[ci];
+    if (p.key === c.key) {
+      const prefix = p.text === c.text ? "" : "~ ";
+      out.push(`${pad}${prefix}${c.text}`);
+      if (p.children.length > 0 || c.children.length > 0) {
+        diffNodeList(p.children, c.children, depth + 1, out);
+      }
+      pi += 1;
+      ci += 1;
+      continue;
+    }
+    const nextCurrIdx = curr.findIndex(
+      (item, idx) => idx > ci && item.key === p.key,
+    );
+    if (nextCurrIdx !== -1) {
+      emitAdded(c, depth, out);
+      ci += 1;
+      continue;
+    }
+    const nextPrevIdx = prev.findIndex(
+      (item, idx) => idx > pi && item.key === c.key,
+    );
+    if (nextPrevIdx !== -1) {
+      emitRemoved(p, depth, out);
+      pi += 1;
+      continue;
+    }
+    emitRemoved(p, depth, out);
+    emitAdded(c, depth, out);
+    pi += 1;
+    ci += 1;
+  }
+  while (pi < prev.length) {
+    emitRemoved(prev[pi], depth, out);
+    pi += 1;
+  }
+  while (ci < curr.length) {
+    emitAdded(curr[ci], depth, out);
+    ci += 1;
+  }
+}
+
+function emitAdded(
+  node: IndexedSnapshotNode,
+  depth: number,
+  out: string[],
+): void {
+  out.push(`${"  ".repeat(depth)}+ ${node.text}`);
+  for (const child of node.children) emitAdded(child, depth + 1, out);
+}
+
+function emitRemoved(
+  node: IndexedSnapshotNode,
+  depth: number,
+  out: string[],
+): void {
+  const suffix =
+    node.size > 1
+      ? ` (+${node.size - 1} ${node.size - 1 === 1 ? "child" : "children"})`
+      : "";
+  out.push(`${"  ".repeat(depth)}- ${node.text}${suffix}`);
+}
+
 /**
  * Remove redundant native snapshot wrappers without changing semantic nodes.
  *

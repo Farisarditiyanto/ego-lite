@@ -106,6 +106,7 @@ import {
   type ManagedPage,
   type PageLedger,
   type PageOrigin,
+  type SnapshotBaseline,
 } from "./page-ledger.js";
 import {
   PageRefRegistry,
@@ -113,6 +114,7 @@ import {
   type PageRefState,
 } from "./page-ref-registry.js";
 import {
+  diffSnapshotContent,
   preparePageSnapshotResult,
   rewriteSnapshotRefIds,
 } from "./snapshot-result.js";
@@ -355,6 +357,7 @@ type PageReloadOptions = Pick<PageGotoOptions, "timeout" | "waitUntil">;
 
 type PageSnapshotOptions = Omit<SnapshotOptions, "root" | "frameId"> & {
   root?: string;
+  diff?: boolean;
 };
 
 type PageScreenshotOptions = Omit<CaptureScreenshotOptions, "full"> & {
@@ -485,6 +488,11 @@ type LedgerPort = {
     spaceId: number,
     label: string,
     refs: PageRefState,
+  ): Promise<void>;
+  setPageSnapshot?(
+    spaceId: number,
+    label: string,
+    snapshot: SnapshotBaseline,
   ): Promise<void>;
   closePage(spaceId: number, label: string): Promise<ManagedPage>;
   keepUnmanaged(
@@ -2321,7 +2329,7 @@ class Page {
             : {}),
         };
       }
-      const { root: _root, ...snapshotOptions } = options;
+      const { root: _root, diff = false, ...snapshotOptions } = options;
       const snapshotScope = options.scope ?? "only_within_viewport";
       const resolveLocatorRoot = async () => {
         const iframeSessions = await this.#frameSessions(page);
@@ -2420,7 +2428,7 @@ class Page {
       for (const ref of result?.refs || []) {
         ref.documentId = pageRefDocumentId(ref, documents);
       }
-      await this.#loadRefs(page);
+      const stored = await this.#loadRefs(page);
       this.#services.pageRefs.invalidateChangedDocuments(
         page.targetId,
         documents,
@@ -2431,15 +2439,47 @@ class Page {
         snapshotScope === "full_page",
       );
       const content = result?.content || "";
+      const scopeKey =
+        snapshotScope === "subtree"
+          ? `subtree:${root ?? options.root ?? ""}`
+          : snapshotScope;
+      const mainDocumentId = documents.get("");
+      const previousBaseline = stored.lastSnapshot;
+      await this.#services.ledger.setPageSnapshot?.(page.spaceId, this.label, {
+        scope: scopeKey,
+        ...(mainDocumentId !== undefined ? { documentId: mainDocumentId } : {}),
+        content,
+      });
+
+      let body = content;
+      if (diff) {
+        const baselineMatches =
+          previousBaseline !== undefined &&
+          previousBaseline.scope === scopeKey &&
+          previousBaseline.documentId === mainDocumentId;
+        if (!baselineMatches) {
+          body = `[diff: full baseline]\n${content}`;
+        } else {
+          const delta = diffSnapshotContent(previousBaseline.content, content);
+          if (!delta.changed) {
+            body = "[diff: unchanged since previous snapshot]\n";
+          } else if (delta.fallbackToFull) {
+            body = `[diff: full snapshot (>85% changed)]\n${content}`;
+          } else {
+            body = `[diff: changes since previous snapshot]\n${delta.content}`;
+          }
+        }
+      }
+
       const header = await this.#snapshotHeader(page);
       const overflow =
         snapshotScope === "only_within_viewport"
           ? await this.#viewportOverflowHint(sessionId)
           : "";
-      if (!overflow) return `${header}\n${content}`;
+      if (!overflow) return `${header}\n${body}`;
       // The native content ends with a newline; keep the hint directly below
       // the last node instead of after a blank line.
-      return `${header}\n${content.replace(/\n+$/, "")}\n${overflow}`;
+      return `${header}\n${body.replace(/\n+$/, "")}\n${overflow}`;
     });
   }
 
@@ -4067,12 +4107,13 @@ class Page {
     return documents;
   }
 
-  async #loadRefs(page: PageTarget): Promise<void> {
+  async #loadRefs(page: PageTarget): Promise<ManagedPage> {
     const stored = await this.#services.ledger.getPage(
       page.spaceId,
       this.label,
     );
     this.#services.pageRefs.restore(page.targetId, stored.refs);
+    return stored;
   }
 
   async #saveRefs(page: PageTarget): Promise<void> {

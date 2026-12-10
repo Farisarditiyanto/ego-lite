@@ -16,6 +16,12 @@ import {
 
 export type PageOrigin = "agent" | "unknown";
 
+export type SnapshotBaseline = {
+  scope: string;
+  documentId?: string;
+  content: string;
+};
+
 export type PageLedgerEntry = {
   targetId: string;
   openedBy: PageOrigin;
@@ -25,6 +31,7 @@ export type PageLedgerEntry = {
    */
   createdInTask?: boolean;
   refs?: PageRefState;
+  lastSnapshot?: SnapshotBaseline;
 };
 
 export type ManagedPage = PageLedgerEntry & {
@@ -292,6 +299,20 @@ export class PageLedgerStore {
       const page = ledger.pages[label];
       if (!page) throw new Error(`page label not found: ${label}`);
       page.refs = validatePageRefState(refs);
+    });
+  }
+
+  async setPageSnapshot(
+    spaceId: number,
+    label: string,
+    snapshot: SnapshotBaseline,
+  ): Promise<void> {
+    assertLabel(label);
+    const normalized = validateSnapshotBaseline(snapshot);
+    await this.#update(spaceId, (ledger) => {
+      const page = ledger.pages[label];
+      if (!page) throw new Error(`page label not found: ${label}`);
+      page.lastSnapshot = normalized;
     });
   }
 
@@ -890,6 +911,9 @@ function validateLedger(
       ...(page.refs === undefined
         ? {}
         : { refs: validatePageRefState(page.refs) }),
+      ...(page.lastSnapshot === undefined
+        ? {}
+        : { lastSnapshot: validateSnapshotBaseline(page.lastSnapshot) }),
     };
   }
   const normalizedUnmanagedTargets = Object.fromEntries(
@@ -917,6 +941,26 @@ function validateLedger(
 
 function normalizePageOrigin(value: unknown): PageOrigin {
   return value === "agent" ? "agent" : "unknown";
+}
+
+function validateSnapshotBaseline(value: unknown): SnapshotBaseline {
+  if (!value || typeof value !== "object") {
+    throw new Error("invalid snapshot baseline");
+  }
+  const raw = value as Record<string, unknown>;
+  if (typeof raw.scope !== "string" || typeof raw.content !== "string") {
+    throw new Error("invalid snapshot baseline");
+  }
+  if (raw.documentId !== undefined && typeof raw.documentId !== "string") {
+    throw new Error("invalid snapshot baseline");
+  }
+  const documentId =
+    typeof raw.documentId === "string" ? raw.documentId : undefined;
+  return {
+    scope: raw.scope,
+    ...(documentId !== undefined ? { documentId } : {}),
+    content: raw.content,
+  };
 }
 
 function cloneLedger(ledger: PageLedger): PageLedger {

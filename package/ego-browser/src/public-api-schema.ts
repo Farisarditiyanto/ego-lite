@@ -258,7 +258,7 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
   {
     name: "Page.snapshot",
     signature:
-      "await page.snapshot({ scope?, root?, includeActionMarks?, includeStableLocator? })",
+      "await page.snapshot({ scope?, root?, includeActionMarks?, includeStableLocator?, diff? })",
     summary:
       "Return a semantic snapshot of the current viewport, full Page, or one subtree rooted at a snapshot ref or unique locator with Page provenance.",
     options: {
@@ -273,6 +273,10 @@ export const PUBLIC_API_SCHEMA: readonly PublicApiEntry[] = [
       ),
       includeActionMarks: option("boolean", "Include action marks."),
       includeStableLocator: option("boolean", "Include stable locators."),
+      diff: option(
+        "boolean",
+        "Return only tree changes since the previous snapshot for the same scope and document, falling back to a full snapshot when no baseline matches or most of the tree changed.",
+      ),
     },
   },
   {

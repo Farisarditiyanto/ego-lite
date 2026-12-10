@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   compactSnapshotContent,
   compactSnapshotResult,
+  diffSnapshotContent,
   preparePageSnapshotResult,
   rewriteSnapshotRefIds,
 } from "../dist/src/snapshot-result.js";
@@ -606,4 +607,62 @@ test("frame provenance ignores a ref token inside an accessible name", async () 
     "the frame-owned ref must still be recognised as a frame descendant",
   );
   assert.equal(result.refs[1].frameId, "frame-child");
+});
+
+test("diffSnapshotContent collapses unchanged subtrees and preserves added refs and removals", () => {
+  const nav = [
+    "  navigation",
+    '    link "Home" [ref=1, loc=role:link[name="Home"]]',
+    '    link "Inbox" [ref=2, loc=role:link[name="Inbox"]]',
+    '    link "Orders" [ref=3, loc=role:link[name="Orders"]]',
+    '    link "Customers" [ref=7, loc=role:link[name="Customers"]]',
+    '    link "Analytics" [ref=8, loc=role:link[name="Analytics"]]',
+    '    link "Billing" [ref=9, loc=role:link[name="Billing"]]',
+    '    link "Settings" [ref=10, loc=role:link[name="Settings"]]',
+  ];
+  const before = [
+    "root",
+    ...nav,
+    "  main",
+    '    heading "Orders"',
+    '    button "Save" [ref=4, loc=role:button[name="Save"]]',
+    "    status",
+    '      text "Loading..."',
+  ].join("\n");
+
+  const after = [
+    "root",
+    ...nav,
+    "  main",
+    '    heading "Orders"',
+    '    button "Saved" [ref=4, loc=role:button[name="Saved"]]',
+    '    dialog "Confirm" [ref=5]',
+    '      button "Continue" [ref=6, loc=role:button[name="Continue"]]',
+  ].join("\n");
+
+  const same = diffSnapshotContent(before, before);
+  assert.equal(same.changed, false);
+  assert.equal(same.fallbackToFull, false);
+
+  const delta = diffSnapshotContent(before, after);
+  assert.equal(delta.changed, true);
+  assert.equal(delta.fallbackToFull, false);
+  assert.match(delta.content, /\.\.\. \(8 unchanged nodes\)/);
+  assert.match(delta.content, /~ button "Saved" \[ref=4/);
+  assert.match(delta.content, /- status \(\+1 child\)/);
+  assert.match(delta.content, /\+ dialog "Confirm" \[ref=5\]/);
+  assert.match(delta.content, /\+ button "Continue" \[ref=6/);
+  assert.doesNotMatch(delta.content, /link "Home"/);
+  assert(delta.content.length < after.length);
+
+  const replaced = [
+    "root",
+    '  heading "Completely different page"',
+    '  link "Alpha" [ref=20]',
+    '  link "Beta" [ref=21]',
+  ].join("\n");
+  const fullFallback = diffSnapshotContent(before, replaced);
+  assert.equal(fullFallback.changed, true);
+  assert.equal(fullFallback.fallbackToFull, true);
+  assert.equal(fullFallback.content, replaced);
 });
