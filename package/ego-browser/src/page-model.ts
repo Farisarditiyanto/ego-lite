@@ -930,7 +930,14 @@ const initializeCreatedSpaceToken = Symbol("initializeCreatedSpace");
 const rollbackCreatedTaskSpaceToken = Symbol("rollbackCreatedTaskSpace");
 const describeMissingPageToken = Symbol("describeMissingPage");
 const finishedTaskToken = Symbol("finishedTask");
+const pageWaitersToken = Symbol("pageWaiters");
 const touchRoundToken = Symbol("touchRound");
+
+type PageWaiterState = {
+  pendingFileChooser?: PendingFileChooser;
+  pendingDownload?: PendingDownload;
+  activeDownload?: Promise<void>;
+};
 /** Gate mode for work that may run alongside other Pages of the same space. */
 const SHARED = { mode: "shared" } as const;
 
@@ -1133,6 +1140,7 @@ class TaskSpace {
   #userPage?: Page | UnmanagedPage;
   /** Labels requested through the legacy adopt(page, { as }) in this process. */
   readonly #legacyLabels = new Map<string, string>();
+  readonly #pageWaiters = new Map<string, PageWaiterState>();
   #stopBrowserEvents?: () => void;
   #backgroundDiscoveryInitialized = false;
   #finished = false;
@@ -1172,6 +1180,16 @@ class TaskSpace {
   /** Whether finish() ended this handle's task. Internal. */
   get [finishedTaskToken](): boolean {
     return this.#finished;
+  }
+
+  /** Shared waiter state for all Page handles referencing one canonical label. Internal. */
+  [pageWaitersToken](label: string): PageWaiterState {
+    let state = this.#pageWaiters.get(label);
+    if (!state) {
+      state = {};
+      this.#pageWaiters.set(label, state);
+    }
+    return state;
   }
 
   /** List this space in the round-end status line. Internal. */
@@ -2139,9 +2157,10 @@ class Page {
   readonly #services: PageModelServices;
   #targetId?: string;
   #openedBy?: PageOrigin;
-  #pendingFileChooser?: PendingFileChooser;
-  #pendingDownload?: PendingDownload;
-  #activeDownload?: Promise<void>;
+
+  get #waiters(): PageWaiterState {
+    return this.#task[pageWaitersToken](this.label);
+  }
 
   constructor(
     task: TaskSpace,
@@ -2548,7 +2567,8 @@ class Page {
   }
 
   #waitForDownload(timeoutMs: number): Promise<Download> {
-    if (this.#pendingDownload || this.#activeDownload) {
+    const waiters = this.#waiters;
+    if (waiters.pendingDownload || waiters.activeDownload) {
       throw new Error("this Page already has an active download wait");
     }
     const pending: PendingDownload = {
@@ -2568,26 +2588,26 @@ class Page {
         });
       })(),
     };
-    this.#pendingDownload = pending;
+    waiters.pendingDownload = pending;
     return (async () => {
       let armed: ArmedDownload | undefined;
       try {
         armed = await pending.arm;
         const artifact = await armed.interception.event;
         const active = artifact.finished.finally(() => {
-          if (this.#activeDownload === active) {
-            this.#activeDownload = undefined;
+          if (waiters.activeDownload === active) {
+            waiters.activeDownload = undefined;
           }
         });
-        this.#activeDownload = active;
+        waiters.activeDownload = active;
         void active.catch(() => {});
         return new Download(this, artifact);
       } catch (error) {
         if (armed) await armed.interception.dispose(asError(error));
         throw error;
       } finally {
-        if (this.#pendingDownload === pending) {
-          this.#pendingDownload = undefined;
+        if (waiters.pendingDownload === pending) {
+          waiters.pendingDownload = undefined;
         }
       }
     })();
@@ -3134,7 +3154,8 @@ class Page {
   ): Promise<FileChooser> {
     validatePublicApiOptions("Page.waitForFileChooser", options);
     const timeoutMs = options.timeout ?? 10_000;
-    if (this.#pendingFileChooser) {
+    const waiters = this.#waiters;
+    if (waiters.pendingFileChooser) {
       throw new Error("this Page is already waiting for a file chooser");
     }
 
@@ -3152,7 +3173,7 @@ class Page {
         });
       })(),
     };
-    this.#pendingFileChooser = pending;
+    waiters.pendingFileChooser = pending;
     return (async () => {
       let armed: ArmedFileChooser | undefined;
       try {
@@ -3163,8 +3184,8 @@ class Page {
         if (armed) await armed.interception.dispose(asError(error));
         throw error;
       } finally {
-        if (this.#pendingFileChooser === pending) {
-          this.#pendingFileChooser = undefined;
+        if (waiters.pendingFileChooser === pending) {
+          waiters.pendingFileChooser = undefined;
         }
       }
     })();
@@ -3573,7 +3594,8 @@ class Page {
       sessionTimeoutMs?: number;
     } = {},
   ): Promise<{ value: T; receipt: PageActionReceipt }> {
-    const explicitDownload = this.#pendingDownload;
+    const waiters = this.#waiters;
+    const explicitDownload = waiters.pendingDownload;
     const armedDownload = explicitDownload
       ? await explicitDownload.arm
       : undefined;
@@ -3581,7 +3603,7 @@ class Page {
       throw new Error("download waiter belongs to a different Page");
     }
     const explicitFileChooser = guardFileChooser
-      ? this.#pendingFileChooser
+      ? waiters.pendingFileChooser
       : undefined;
     if (explicitFileChooser) {
       const armed = await explicitFileChooser.arm;

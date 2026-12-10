@@ -9662,3 +9662,30 @@ test("Page.goto suggests switching sources after repeated timeouts to the same h
     );
   });
 });
+
+test("separate task.page(label) handles coordinate waitForFileChooser without colliding with the safety guard", async () => {
+  await withFixture(async (fixture) => {
+    const task = taskForRound(fixture, "round-a");
+    const page = await openTestPage(
+      task,
+      "https://example.test/separate-handles",
+    );
+    fixture.openFileChooserOnNextClick({
+      backendNodeId: 99,
+      mode: "selectSingle",
+    });
+
+    const [chooser] = await Promise.all([
+      task.page(page.label).waitForFileChooser({ timeout: 1_234 }),
+      task.page(page.label).click("#open-upload"),
+    ]);
+    await chooser.setFiles("/tmp/report.pdf");
+
+    const prepareCalls = fixture.calls.filter(
+      ([kind]) => kind === "prepareFileChooser",
+    );
+    assert.equal(prepareCalls.length, 1);
+    assert.equal(prepareCalls[0][2].cancel, false);
+    assert.equal(fixture.systemFileChooserOpened(), false);
+  });
+});
