@@ -1904,24 +1904,35 @@ class TaskSpace {
       return;
     }
 
-    void this.#services.gate
-      .withSpace(
-        this.id,
-        async () => {
-          const before = await this.#services.ledger.read(this.id);
-          const tabs = await this.#services.listTabs();
-          const tab = tabs.find(
-            (candidate) => candidate.targetId === info.targetId,
-          );
-          if (!tab) return;
-          await this.#adoptDiscoveredChildPage(before, {
-            ...tab,
-            openerId: info.openerId,
-            url: tab.url || info.url,
-          });
-        },
-        SHARED,
-      )
+    void this.#services.ledger
+      .read(this.id)
+      .then((before) => {
+        if (
+          !labelForTarget(before, info.openerId) ||
+          labelForTarget(before, info.targetId) ||
+          Object.hasOwn(before.unmanagedTargets, info.targetId)
+        ) {
+          return;
+        }
+        return this.#services.gate.withSpace(
+          this.id,
+          async () => {
+            const latest = await this.#services.ledger.read(this.id);
+            if (!labelForTarget(latest, info.openerId)) return;
+            const tabs = await this.#services.listTabs();
+            const tab = tabs.find(
+              (candidate) => candidate.targetId === info.targetId,
+            );
+            if (!tab) return;
+            await this.#adoptDiscoveredChildPage(latest, {
+              ...tab,
+              openerId: info.openerId,
+              url: tab.url || info.url,
+            });
+          },
+          SHARED,
+        );
+      })
       .catch(() => {
         // The next task.tabs() reconciliation remains the fallback.
       });

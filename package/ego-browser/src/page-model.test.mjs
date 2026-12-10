@@ -9662,3 +9662,48 @@ test("Page.goto suggests switching sources after repeated timeouts to the same h
     );
   });
 });
+
+test("background popup discovery ignores Target.targetCreated from another space without acquiring the space gate", async () => {
+  await withFixture(async (fixture) => {
+    const spaceGateCalls = [];
+    const baseWithSpace = fixture.services.gate.withSpace.bind(
+      fixture.services.gate,
+    );
+    const task = taskForRound(fixture, "round-a", {
+      gate: {
+        withPage: fixture.services.gate.withPage.bind(fixture.services.gate),
+        withSpace(spaceId, operation, mode) {
+          spaceGateCalls.push(spaceId);
+          return baseWithSpace(spaceId, operation, mode);
+        },
+      },
+    });
+    await openTestPage(task, "https://example.test/space-a");
+
+    const gateCallsBefore = spaceGateCalls.length;
+    const listTabsBefore = fixture.calls.filter(
+      ([kind]) => kind === "listTabs",
+    ).length;
+
+    fixture.emitBrowserEvent("Target.targetCreated", {
+      targetInfo: {
+        targetId: "target-popup-in-space-b",
+        openerId: "target-opener-in-space-b",
+        type: "page",
+        url: "https://example.test/popup-b",
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    assert.equal(
+      spaceGateCalls.length,
+      gateCallsBefore,
+      "an unrelated space popup must not acquire the native space gate",
+    );
+    assert.equal(
+      fixture.calls.filter(([kind]) => kind === "listTabs").length,
+      listTabsBefore,
+      "an unrelated space popup must not call listTabs for this space",
+    );
+  });
+});
