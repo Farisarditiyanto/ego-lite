@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { clickInPage } from "../dist/src/driver/page-actions.js";
+import { clickInPage, fillInPage } from "../dist/src/driver/page-actions.js";
 import { HIT_TARGET_HELPERS } from "../dist/src/driver/action-target.js";
 import { RefMap } from "../dist/src/ref-map.js";
 
@@ -600,4 +600,127 @@ test("Page click surfaces rect and viewport diagnostics on visibility failures",
     () => clickInPage(stuckOffscreen, "session:page", new RefMap(), "#button"),
     /page\.click failed: element is not visible in the viewport \(rect 120x36 at 40,1480; viewport 1280x720\)/,
   );
+});
+
+test("Page fill uses the native HTMLInputElement value setter for direct input types and normalizes color hex", async () => {
+  const runFillPreparation = async (el, value) => {
+    const services = {
+      async cdp(method, params = {}) {
+        if (method === "Runtime.evaluate") {
+          return params.returnByValue === false
+            ? { result: { objectId: "input-1" } }
+            : { result: { value: 1 } };
+        }
+        if (method === "Runtime.callFunctionOn") {
+          if (params.returnByValue === false) {
+            return { result: { objectId: "input-1" } };
+          }
+          if (params.functionDeclaration.includes("function fillPreparation")) {
+            const fn = new Function(
+              `return (${params.functionDeclaration});`,
+            )();
+            const args = (params.arguments || []).map((arg) => arg.value);
+            return { result: { value: fn.apply(el, args) } };
+          }
+          return { result: { value: { x: 10, y: 20, ok: true } } };
+        }
+        return {};
+      },
+      async showAgentMousePosition() {},
+      async showAgentTaskState() {},
+      async sleep() {},
+    };
+    await fillInPage(services, "session:page", new RefMap(), "#target", value);
+  };
+
+  function makeDirectInput(type, initialValue, normalize = (v) => String(v)) {
+    let domValue = initialValue;
+    let reactTracked = initialValue;
+    let reactOnChangeCalls = 0;
+    const events = [];
+    class FakeHTMLInputElement {}
+    Object.defineProperty(FakeHTMLInputElement.prototype, "value", {
+      configurable: true,
+      get() {
+        return domValue;
+      },
+      set(v) {
+        domValue = normalize(v);
+      },
+    });
+    const el = Object.create(FakeHTMLInputElement.prototype);
+    Object.assign(el, {
+      isConnected: true,
+      nodeName: "INPUT",
+      type,
+      readOnly: false,
+      disabled: false,
+      ownerDocument: {
+        defaultView: {
+          innerWidth: 1280,
+          innerHeight: 720,
+          HTMLInputElement: FakeHTMLInputElement,
+          getComputedStyle: () => ({ visibility: "visible", display: "block" }),
+        },
+      },
+      getBoundingClientRect: () => ({
+        left: 10,
+        top: 10,
+        right: 110,
+        bottom: 40,
+        width: 100,
+        height: 30,
+      }),
+      focus() {},
+      matches: () => false,
+      getAttribute: () => null,
+      dispatchEvent(event) {
+        events.push(event.type);
+        if (event.type === "input" && el.value !== reactTracked) {
+          reactTracked = el.value;
+          reactOnChangeCalls += 1;
+        }
+        return true;
+      },
+    });
+    // Mirror React's inputValueTracking own-property value wrapper.
+    const protoDesc = Object.getOwnPropertyDescriptor(
+      FakeHTMLInputElement.prototype,
+      "value",
+    );
+    Object.defineProperty(el, "value", {
+      configurable: true,
+      get() {
+        return protoDesc.get.call(this);
+      },
+      set(v) {
+        reactTracked = String(v);
+        protoDesc.set.call(this, v);
+      },
+    });
+    return {
+      el,
+      stats: () => ({ domValue, reactTracked, reactOnChangeCalls, events }),
+    };
+  }
+
+  const dateInput = makeDirectInput("date", "2026-01-01");
+  await runFillPreparation(dateInput.el, "2026-06-15");
+  assert.deepEqual(dateInput.stats(), {
+    domValue: "2026-06-15",
+    reactTracked: "2026-06-15",
+    reactOnChangeCalls: 1,
+    events: ["input", "change"],
+  });
+
+  const colorInput = makeDirectInput("color", "#000000", (v) =>
+    /^#[0-9a-f]{6}$/i.test(v) ? v.toLowerCase() : "#000000",
+  );
+  await runFillPreparation(colorInput.el, "#FF00AA");
+  assert.deepEqual(colorInput.stats(), {
+    domValue: "#ff00aa",
+    reactTracked: "#ff00aa",
+    reactOnChangeCalls: 1,
+    events: ["input", "change"],
+  });
 });

@@ -455,10 +455,16 @@ export async function fillInPage(
           return { error: "cannot type non-numeric text into input[type=number]" };
         }
         if (directTypes.has(type)) {
-          const nextValue = value.trim();
+          const nextValue =
+            type === "color" ? value.trim().toLowerCase() : value.trim();
           this.focus({ preventScroll: true });
           if (isActionTargetDisabled(this)) return { error: "element is disabled" };
-          this.value = nextValue;
+          const nativeValueSetter = Object.getOwnPropertyDescriptor(
+            view.HTMLInputElement?.prototype,
+            "value",
+          )?.set;
+          if (nativeValueSetter) nativeValueSetter.call(this, nextValue);
+          else this.value = nextValue;
           if (this.value !== nextValue) return { error: "malformed value" };
           this.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
           this.dispatchEvent(new Event("change", { bubbles: true }));
