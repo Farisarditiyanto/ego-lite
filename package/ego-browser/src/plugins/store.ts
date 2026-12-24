@@ -933,15 +933,31 @@ export function parseThirdPartyOrigin(source: string): ThirdPartyOrigin {
     source,
   );
   if (github) {
+    const subdir = github[3] ? github[3].slice(1) : undefined;
+    if (
+      subdir &&
+      subdir.split("/").some((part) => part === "." || part === "..")
+    ) {
+      throw new Error(`invalid plugin subdir in ${JSON.stringify(source)}`);
+    }
+    if (github[4]?.startsWith("-")) {
+      throw new Error(`invalid git ref in ${JSON.stringify(source)}`);
+    }
     return {
       kind: "git",
       url: `https://github.com/${github[1]}/${github[2]}.git`,
-      subdir: github[3] ? github[3].slice(1) : undefined,
+      subdir,
       ref: github[4],
     };
   }
   if (/^git\+/.test(source) || /\.git(#.*)?$/.test(source)) {
     const [url, ref] = source.replace(/^git\+/, "").split("#");
+    if (!url || url.startsWith("-")) {
+      throw new Error(`invalid git plugin URL: ${JSON.stringify(source)}`);
+    }
+    if (ref?.startsWith("-")) {
+      throw new Error(`invalid git ref: ${JSON.stringify(source)}`);
+    }
     return { kind: "git", url, ref };
   }
   if (/^https?:\/\//.test(source)) {
@@ -979,10 +995,23 @@ export async function bundleFromOrigin(
   const work = await mkdtemp(join(tmpdir(), "ego-plugin-"));
   try {
     const args = ["clone", "--depth", "1"];
-    if (origin.ref) args.push("--branch", origin.ref);
-    args.push(origin.url, join(work, "repo"));
+    if (origin.ref) {
+      if (origin.ref.startsWith("-")) {
+        throw new Error(`invalid git ref: ${origin.ref}`);
+      }
+      args.push("--branch", origin.ref);
+    }
+    if (origin.url.startsWith("-")) {
+      throw new Error(`invalid git plugin URL: ${origin.url}`);
+    }
+    args.push("--", origin.url, join(work, "repo"));
     await promisify(execFile)("git", args, { timeout: timeoutMs });
-    return bundleFromDirectory(join(work, "repo", origin.subdir || ""));
+    const repoRoot = resolve(work, "repo");
+    const targetDir = resolve(repoRoot, origin.subdir || "");
+    if (targetDir !== repoRoot && !targetDir.startsWith(repoRoot + sep)) {
+      throw new Error(`plugin subdir ${origin.subdir} escapes repository`);
+    }
+    return bundleFromDirectory(targetDir);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }

@@ -44,8 +44,10 @@ import {
 } from "../../dist/src/plugins/manifest.js";
 import {
   bundleFromDirectory,
+  bundleFromOrigin,
   installBundleIf,
   installedVersionDir,
+  parseThirdPartyOrigin,
   readLock,
   refreshOfficialIndex,
   writeJsonFile,
@@ -3114,4 +3116,48 @@ test("without an official index, installs and updates say the index is unavailab
     code: "PLUGIN_INSTALL_FAILED",
     message: /\(the official index is disabled\)/,
   });
+});
+
+test("parseThirdPartyOrigin and bundleFromOrigin reject subdir traversal and leading-dash git options", async () => {
+  assert.throws(
+    () => parseThirdPartyOrigin("github:owner/repo/../../etc"),
+    /invalid plugin subdir/,
+  );
+  assert.throws(
+    () => parseThirdPartyOrigin("github:owner/repo/./sub"),
+    /invalid plugin subdir/,
+  );
+  assert.throws(
+    () => parseThirdPartyOrigin("github:owner/repo#--upload-pack=x"),
+    /invalid git ref/,
+  );
+  assert.throws(
+    () => parseThirdPartyOrigin("git+--upload-pack=x"),
+    /invalid git plugin URL/,
+  );
+  assert.throws(
+    () => parseThirdPartyOrigin("git+https://example.com/repo.git#--bad-ref"),
+    /invalid git ref/,
+  );
+  await assert.rejects(
+    () => bundleFromOrigin({ kind: "git", url: "--upload-pack=x" }, 5_000),
+    /invalid git plugin URL/,
+  );
+  await assert.rejects(
+    () =>
+      bundleFromOrigin(
+        { kind: "git", url: "https://example.com/repo.git", ref: "--bad" },
+        5_000,
+      ),
+    /invalid git ref/,
+  );
+  assert.deepEqual(
+    parseThirdPartyOrigin("github:owner/repo/plugins/foo#v1.0.0"),
+    {
+      kind: "git",
+      url: "https://github.com/owner/repo.git",
+      subdir: "plugins/foo",
+      ref: "v1.0.0",
+    },
+  );
 });
