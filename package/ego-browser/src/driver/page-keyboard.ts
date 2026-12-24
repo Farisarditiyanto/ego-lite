@@ -156,7 +156,7 @@ export class PageKeyboardController {
     assertClipboardContent(content);
     return this.#runObserved((sessionId) =>
       this.#services.withTemporaryClipboardText(content, () =>
-        this.pressInSession(sessionId, "ControlOrMeta+V"),
+        this.pressInSession(sessionId, "ControlOrMeta+KeyV"),
       ),
     );
   }
@@ -172,7 +172,7 @@ export class PageKeyboardController {
   ): Promise<unknown> {
     assertText(text, "page.keyboard.type");
     return this.#run(async (sessionId) => {
-      for (const character of text) {
+      for (const character of text.replace(/\r\n/g, "\n")) {
         if (keyboardLayout.has(character)) {
           await this.#down(sessionId, character);
           if (options.delay) await this.#services.sleep(options.delay);
@@ -193,6 +193,30 @@ export class PageKeyboardController {
       this.#pressedModifiers.has("Shift"),
     );
     const autoRepeat = this.#pressedCodes.has(definition.code);
+    const nextModifiers = new Set(this.#pressedModifiers);
+    if (isModifier(definition.key)) {
+      nextModifiers.add(definition.key);
+    }
+
+    const text = keyText(definition, nextModifiers);
+    const commands = editingCommands(
+      definition.code,
+      nextModifiers,
+      this.#services.platform,
+    );
+    await dispatchKey(this.#services, sessionId, {
+      type: text ? "keyDown" : "rawKeyDown",
+      modifiers: modifierMask(nextModifiers),
+      windowsVirtualKeyCode: definition.keyCodeWithoutLocation,
+      code: definition.code,
+      commands,
+      key: definition.key,
+      text,
+      unmodifiedText: text,
+      autoRepeat,
+      location: definition.location,
+      isKeypad: definition.location === KEYPAD_LOCATION,
+    });
     this.#pressedCodes.add(definition.code);
     if (isModifier(definition.key)) {
       this.#pressedModifiers.add(definition.key);
@@ -210,26 +234,6 @@ export class PageKeyboardController {
         }
       }),
     );
-
-    const text = keyText(definition, this.#pressedModifiers);
-    const commands = editingCommands(
-      definition.code,
-      this.#pressedModifiers,
-      this.#services.platform,
-    );
-    await dispatchKey(this.#services, sessionId, {
-      type: text ? "keyDown" : "rawKeyDown",
-      modifiers: this.modifierMask(),
-      windowsVirtualKeyCode: definition.keyCodeWithoutLocation,
-      code: definition.code,
-      commands,
-      key: definition.key,
-      text,
-      unmodifiedText: text,
-      autoRepeat,
-      location: definition.location,
-      isKeypad: definition.location === KEYPAD_LOCATION,
-    });
   }
 
   async #up(sessionId: string, input: string): Promise<void> {

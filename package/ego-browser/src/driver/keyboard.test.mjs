@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 
 import { setOverrides } from "../../dist/src/state.js";
 import { pressKey } from "../../dist/src/driver/keyboard.js";
+import { PageKeyboardController } from "../../dist/src/driver/page-keyboard.js";
 
 test("pressKey emits the macOS paste shortcut as a native editing sequence", async () => {
   const calls = [];
@@ -291,4 +292,49 @@ test("pressKey skips probe fallback when CDP dispatch is trusted", async () => {
     /probe\.seen/,
     "finish expression checks probe.seen flag",
   );
+});
+
+test("PageKeyboardController keeps modifier state clean on failed down(), normalizes CRLF in type(), and sends lowercase key 'v' in paste()", async () => {
+  const dispatched = [];
+  let failNextDispatch = true;
+  const services = {
+    platform: "win32",
+    async cdp(method, params) {
+      if (method === "Input.dispatchKeyEvent") {
+        if (failNextDispatch) {
+          failNextDispatch = false;
+          throw new Error("dialog opened before dispatch");
+        }
+        dispatched.push(params);
+      }
+      return {};
+    },
+    async sleep() {},
+    async withTemporaryClipboardText(_content, fn) {
+      return fn();
+    },
+  };
+  const run = async (fn) => fn("session:page");
+  const keyboard = new PageKeyboardController(services, run, run);
+
+  // 1. Failed down("Control") must not leave Control stuck in modifierMask().
+  await assert.rejects(() => keyboard.down("Control"), /dialog opened/);
+  assert.equal(keyboard.modifierMask(), 0);
+
+  // 2. Windows CRLF ("\r\n") must dispatch one Enter, not two.
+  await keyboard.type("a\r\nb");
+  const enterDowns = dispatched.filter(
+    (e) =>
+      (e.type === "keyDown" || e.type === "rawKeyDown") && e.key === "Enter",
+  );
+  assert.equal(enterDowns.length, 1);
+
+  // 3. paste() must send lowercase key "v" (not unshifted uppercase "V").
+  dispatched.length = 0;
+  await keyboard.paste("hello");
+  const vDown = dispatched.find(
+    (e) =>
+      (e.type === "keyDown" || e.type === "rawKeyDown") && e.code === "KeyV",
+  );
+  assert.equal(vDown?.key, "v");
 });
