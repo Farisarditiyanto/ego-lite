@@ -565,7 +565,7 @@ type PageModelServices = {
   pendingDialog(sessionId: string): Record<string, unknown> | null;
   prepareFileChooser(
     sessionId: string,
-    options: { timeoutMs: number; cancel: boolean },
+    options: { timeoutMs?: number; cancel: boolean },
   ): FileChooserInterception;
   drainEvents(sessionId: string): any[];
   ensureNetworkTracking(
@@ -3772,15 +3772,14 @@ class Page {
       async ({ sessionId }) => {
         await this.#activate(page.targetId);
         await armedDownload?.interception.ready(sessionId);
-        const fileChooserGuard =
-          guardFileChooser && !explicitFileChooser
-            ? this.#services.prepareFileChooser(sessionId, {
-                timeoutMs: 1_000,
-                cancel: true,
-              })
-            : undefined;
         const popupWatch = await this.#watchPopups(inputAction, page.targetId);
+        let fileChooserGuard: FileChooserInterception | undefined;
         try {
+          if (guardFileChooser && !explicitFileChooser) {
+            fileChooserGuard = this.#services.prepareFileChooser(sessionId, {
+              cancel: true,
+            });
+          }
           await fileChooserGuard?.ready;
           const fileInputProbe = fileChooserGuard
             ? await this.#installFileInputProbe(sessionId)

@@ -3099,3 +3099,94 @@ test("a cancelled plugin stops waiting for a stalled session attachment others s
     else globalThis.ego = previous;
   }
 });
+
+test("prepareFileChooser disposed before enable settles does not schedule an orphaned timer", async () => {
+  const previous = globalThis.ego;
+  let resolveEnable;
+  const runtime = {
+    sendCDPMessage(payload) {
+      const request = JSON.parse(payload);
+      if (request.method === "Target.attachToTarget") {
+        queueMicrotask(() => {
+          runtime.onCDPMessage(
+            JSON.stringify({
+              id: request.id,
+              result: { sessionId: "session-early-dispose" },
+            }),
+          );
+        });
+        return;
+      }
+      if (
+        request.method === "Page.setInterceptFileChooserDialog" &&
+        request.params?.enabled === true
+      ) {
+        resolveEnable = () => {
+          runtime.onCDPMessage(JSON.stringify({ id: request.id, result: {} }));
+        };
+        return;
+      }
+      queueMicrotask(() => {
+        runtime.onCDPMessage(JSON.stringify({ id: request.id, result: {} }));
+      });
+    },
+  };
+  globalThis.ego = runtime;
+  try {
+    const attached = await browserCdp("Target.attachToTarget", {
+      targetId: "target-early-dispose",
+      flatten: true,
+    });
+    const interception = prepareFileChooser(attached.result.sessionId, {
+      timeoutMs: 60_000,
+      cancel: true,
+    });
+    const disposing = interception.dispose(new Error("disposed early"));
+    resolveEnable();
+    await disposing;
+    assert.equal(interception.timer, undefined);
+  } finally {
+    invalidateSession();
+    if (previous === undefined) delete globalThis.ego;
+    else globalThis.ego = previous;
+  }
+});
+
+test("prepareFileChooser without timeoutMs stays armed until disposed", async () => {
+  const previous = globalThis.ego;
+  const interceptCalls = [];
+  const runtime = {
+    sendCDPMessage(payload) {
+      const request = JSON.parse(payload);
+      if (request.method === "Page.setInterceptFileChooserDialog") {
+        interceptCalls.push(request.params.enabled);
+      }
+      const result =
+        request.method === "Target.attachToTarget"
+          ? { sessionId: "session-unbounded-guard" }
+          : {};
+      queueMicrotask(() => {
+        runtime.onCDPMessage(JSON.stringify({ id: request.id, result }));
+      });
+    },
+  };
+  globalThis.ego = runtime;
+  try {
+    const attached = await browserCdp("Target.attachToTarget", {
+      targetId: "target-unbounded-guard",
+      flatten: true,
+    });
+    const interception = prepareFileChooser(attached.result.sessionId, {
+      cancel: true,
+    });
+    await interception.ready;
+    assert.equal(interception.timer, undefined);
+    assert.deepEqual(interceptCalls, [true]);
+    await interception.dispose();
+    assert.deepEqual(interceptCalls, [true, false]);
+  } finally {
+    invalidateSession();
+    if (previous === undefined) delete globalThis.ego;
+    else globalThis.ego = previous;
+  }
+});

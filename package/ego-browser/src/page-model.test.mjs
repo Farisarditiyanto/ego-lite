@@ -7378,6 +7378,7 @@ test("unhandled file choosers are cancelled before a system dialog appears", asy
       ([kind]) => kind === "prepareFileChooser",
     );
     assert.equal(prepared[2].cancel, true);
+    assert.equal(prepared[2].timeoutMs, undefined);
     assert.equal(fixture.systemFileChooserOpened(), false);
   });
 });

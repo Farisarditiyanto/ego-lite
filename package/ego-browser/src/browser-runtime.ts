@@ -1431,7 +1431,7 @@ const CHOOSER_DISABLE_TIMEOUT_MS = 2_000;
  */
 export function prepareFileChooser(
   sessionId: string,
-  { timeoutMs, cancel }: { timeoutMs: number; cancel: boolean },
+  { timeoutMs, cancel }: { timeoutMs?: number; cancel: boolean },
 ): FileChooserInterception {
   const targetId = sessionTargets.get(sessionId);
   const target = targetId ? targetStates.get(targetId) : undefined;
@@ -1527,6 +1527,8 @@ export function prepareFileChooser(
     sessionId,
   )
     .then(() => {
+      if (observed || target.fileChooserInterception !== interception) return;
+      if (timeoutMs === undefined) return;
       interception.timer = setTimeout(() => {
         const error: any = new Error(
           `page.waitForFileChooser timed out after ${timeoutMs}ms`,
