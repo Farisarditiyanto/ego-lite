@@ -793,3 +793,188 @@ test("Page fill restores a direct input when the browser rejects the value", asy
   assert.equal(input.value(), "10");
   assert.deepEqual(input.stats, { tracked: "10", onChange: 0, events: [] });
 });
+
+test("Page fill selects contenteditable contents via shadowRoot.getSelection()", async () => {
+  const winSelectionCalls = [];
+  const shadowSelectionCalls = [];
+  const insertedText = [];
+  let shadowRanges = [];
+
+  const shadowRoot = {
+    nodeType: 11,
+    activeElement: null,
+    host: null,
+    getSelection() {
+      return {
+        get rangeCount() {
+          return shadowRanges.length;
+        },
+        get anchorNode() {
+          return shadowRanges[0]?.node ?? null;
+        },
+        get focusNode() {
+          return shadowRanges[0]?.node ?? null;
+        },
+        removeAllRanges() {
+          shadowSelectionCalls.push("removeAllRanges");
+          shadowRanges = [];
+        },
+        addRange(range) {
+          shadowSelectionCalls.push("addRange");
+          shadowRanges = [range];
+        },
+      };
+    },
+  };
+
+  const docSelection = {
+    get rangeCount() {
+      return 0;
+    },
+    removeAllRanges() {
+      winSelectionCalls.push("removeAllRanges");
+      shadowRanges = [];
+    },
+    addRange() {
+      // Blink ignores ranges whose endpoints live inside a ShadowRoot.
+      winSelectionCalls.push("addRange");
+    },
+  };
+
+  const doc = {
+    nodeType: 9,
+    body: {
+      tagName: "BODY",
+      parentElement: null,
+      getRootNode: () => doc,
+      getAttribute: () => null,
+      hasAttribute: () => false,
+    },
+    documentElement: {
+      tagName: "HTML",
+      parentElement: null,
+      getRootNode: () => doc,
+      getAttribute: () => null,
+      hasAttribute: () => false,
+    },
+    activeElement: null,
+    getSelection: () => docSelection,
+    createRange() {
+      const range = { node: null };
+      range.selectNodeContents = (node) => {
+        range.node = node;
+      };
+      return range;
+    },
+    defaultView: {
+      innerWidth: 1280,
+      innerHeight: 800,
+      getComputedStyle: () => ({
+        display: "block",
+        visibility: "visible",
+        overflowX: "visible",
+        overflowY: "visible",
+      }),
+      getSelection: () => docSelection,
+    },
+  };
+
+  const editor = {
+    tagName: "DIV",
+    nodeName: "DIV",
+    type: "",
+    isConnected: true,
+    isContentEditable: true,
+    readOnly: false,
+    parentElement: null,
+    textContent: "old",
+    get innerText() {
+      return this.textContent;
+    },
+    ownerDocument: doc,
+    getRootNode: () => shadowRoot,
+    contains: (node) => node === editor,
+    focus() {
+      doc.activeElement = shadowRoot.host;
+      shadowRoot.activeElement = editor;
+    },
+    getBoundingClientRect: () => ({
+      left: 0,
+      top: 0,
+      right: 120,
+      bottom: 30,
+      width: 120,
+      height: 30,
+    }),
+    getClientRects: () => [
+      { left: 0, top: 0, right: 120, bottom: 30, width: 120, height: 30 },
+    ],
+    matches: () => false,
+    closest: () => null,
+    getAttribute: (name) => (name === "contenteditable" ? "true" : null),
+    hasAttribute: (name) => name === "contenteditable",
+  };
+  shadowRoot.host = {
+    tagName: "X-COMPOSER",
+    isConnected: true,
+    parentElement: doc.body,
+    shadowRoot,
+    ownerDocument: doc,
+    getRootNode: () => doc,
+    getAttribute: () => null,
+    hasAttribute: () => false,
+    contains: () => false,
+  };
+  doc.activeElement = shadowRoot.host;
+
+  const prevDoc = globalThis.document;
+  globalThis.document = doc;
+  const services = {
+    async cdp(method, params = {}) {
+      if (method === "Runtime.evaluate") {
+        return params.returnByValue === false
+          ? { result: { objectId: "editor-1" } }
+          : { result: { value: 1 } };
+      }
+      if (method === "Input.insertText") {
+        insertedText.push(params.text);
+        editor.textContent = params.text;
+        return {};
+      }
+      if (method !== "Runtime.callFunctionOn") return {};
+      if (params.returnByValue === false) {
+        return { result: { objectId: "editor-1" } };
+      }
+      if (
+        params.functionDeclaration.includes("function fillPreparation") ||
+        params.functionDeclaration.includes("function assertFillTarget")
+      ) {
+        const fn = new Function(`return (${params.functionDeclaration});`)();
+        const args = (params.arguments || []).map((argument) => argument.value);
+        return { result: { value: fn.apply(editor, args) } };
+      }
+      return { result: { value: { x: 10, y: 15, ok: true } } };
+    },
+    async showAgentMousePosition() {},
+    async showAgentTaskState() {},
+    async sleep() {},
+  };
+
+  try {
+    await fillInPage(
+      services,
+      "session:page",
+      new RefMap(),
+      "#shadow-ce",
+      "hello shadow",
+    );
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+  }
+
+  assert.deepEqual(winSelectionCalls, []);
+  assert.deepEqual(shadowSelectionCalls, ["removeAllRanges", "addRange"]);
+  assert.deepEqual(insertedText, ["hello shadow"]);
+  assert.equal(editor.textContent, "hello shadow");
+});

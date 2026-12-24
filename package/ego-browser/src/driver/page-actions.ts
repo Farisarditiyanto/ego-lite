@@ -513,7 +513,9 @@ export async function fillInPage(
       } else {
         const range = this.ownerDocument.createRange();
         range.selectNodeContents(this);
-        const selection = this.ownerDocument.defaultView.getSelection();
+        const root = this.getRootNode?.();
+        const selection =
+          root?.getSelection?.() || this.ownerDocument.defaultView.getSelection();
         selection?.removeAllRanges();
         selection?.addRange(range);
       }
