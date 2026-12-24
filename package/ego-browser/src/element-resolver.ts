@@ -941,9 +941,22 @@ async function runtimePageContexts(
   iframeSessions,
 ): Promise<PageRuntimeContext[]> {
   const contexts = pageContexts(sessionId, iframeSessions);
-  return Promise.all(
+  const settled = await Promise.allSettled(
     contexts.map((context) => runtimePageContext(cdp, context)),
   );
+  const ready: PageRuntimeContext[] = [];
+  for (let i = 0; i < settled.length; i += 1) {
+    const result = settled[i];
+    if (result.status === "fulfilled") {
+      ready.push(result.value);
+    } else if (
+      !contexts[i].frameId ||
+      !(result.reason instanceof ElementResolutionError)
+    ) {
+      throw result.reason;
+    }
+  }
+  return ready;
 }
 
 async function availableRuntimePageContexts(

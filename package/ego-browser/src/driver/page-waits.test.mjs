@@ -882,3 +882,43 @@ test("navigateInPage reports three-phase timing when committed document times ou
     },
   );
 });
+
+test("waitForSelectorInPage(hidden|detached) inspects the main document when a same-process iframe fails createIsolatedWorld", async () => {
+  for (const state of ["hidden", "detached"]) {
+    let now = 0;
+    let mainEvalCalls = 0;
+    const services = {
+      async cdp(method, params) {
+        if (method === "Page.createIsolatedWorld") {
+          throw new Error("Frame with the given frameId is not found.");
+        }
+        if (method === "Runtime.evaluate" && params?.contextId === undefined) {
+          mainEvalCalls += 1;
+          return { result: { value: { matched: 1, visible: 1 } } };
+        }
+        throw new Error(`unexpected CDP method: ${method}`);
+      },
+      now: () => now,
+      async sleep(ms) {
+        now += ms;
+      },
+    };
+    const sameProcessIframe = new Map([["frame-ad", "session:page"]]);
+    await assert.rejects(
+      () =>
+        waitForSelectorInPage(
+          services,
+          "session:page",
+          sameProcessIframe,
+          "#loading-spinner",
+          { state, timeout: 300 },
+          async () => sameProcessIframe,
+        ),
+      /page\.waitForSelector timed out after 300ms: #loading-spinner/,
+    );
+    assert.ok(
+      mainEvalCalls > 0,
+      `main document must be inspected for state=${state}`,
+    );
+  }
+});

@@ -215,7 +215,10 @@ export async function waitForSelectorInPage(
       if (!isRetryableSelectorWaitError(error, sessionId)) {
         throw error;
       }
-      if (error instanceof ElementResolutionError) {
+      if (
+        error instanceof ElementResolutionError &&
+        !/^Frame .+ is not ready:/.test(error.message)
+      ) {
         if (state === "detached" || state === "hidden") return true;
         refreshFrames = true;
       } else {
