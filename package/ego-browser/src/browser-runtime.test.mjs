@@ -12,6 +12,7 @@ import {
   invalidateSession,
   networkActivity,
   pageNetworkSessions,
+  pendingDialog,
   prepareFileChooser,
   subscribeBrowserEvents,
   subscribePageEvents,
@@ -3093,6 +3094,165 @@ test("a cancelled plugin stops waiting for a stalled session attachment others s
     const later = ensureSession("page-held", 10_000);
     releaseAttach();
     assert.equal(await later, "held-session");
+  } finally {
+    invalidateSession();
+    if (previous === undefined) delete globalThis.ego;
+    else globalThis.ego = previous;
+  }
+});
+
+test("stale Target.detachedFromTarget ignores old sessionId and preserves active session state", async () => {
+  const previous = globalThis.ego;
+  const runtime = {
+    sendCDPMessage(payload) {
+      const request = JSON.parse(payload);
+      const result =
+        request.method === "Target.attachToTarget"
+          ? { sessionId: "session-new-2" }
+          : {};
+      queueMicrotask(() => {
+        runtime.onCDPMessage(JSON.stringify({ id: request.id, result }));
+      });
+    },
+  };
+  globalThis.ego = runtime;
+  try {
+    const attached = await browserCdp("Target.attachToTarget", {
+      targetId: "target-reattached",
+      flatten: true,
+    });
+    const activeSessionId = attached.result.sessionId;
+    const fc = prepareFileChooser(activeSessionId, {
+      timeoutMs: 10_000,
+      cancel: true,
+    });
+    await fc.ready;
+    let fcRejected = null;
+    fc.event.catch((err) => {
+      fcRejected = err.message;
+    });
+    runtime.onCDPMessage(
+      JSON.stringify({
+        sessionId: activeSessionId,
+        method: "Page.javascriptDialogOpening",
+        params: { type: "alert", message: "keep-me" },
+      }),
+    );
+    assert.equal(pendingDialog(activeSessionId)?.message, "keep-me");
+
+    // Stale detach for an older session S1 on the same targetId must not wipe S2.
+    runtime.onCDPMessage(
+      JSON.stringify({
+        method: "Target.detachedFromTarget",
+        params: { sessionId: "session-old-1", targetId: "target-reattached" },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(pendingDialog(activeSessionId)?.message, "keep-me");
+    assert.equal(fcRejected, null);
+    await fc.dispose();
+  } finally {
+    invalidateSession();
+    if (previous === undefined) delete globalThis.ego;
+    else globalThis.ego = previous;
+  }
+});
+
+test("ensureSession rejects when session detaches mid-setup and OOPIF attach preserves defaultTargetId", async () => {
+  const previous = globalThis.ego;
+  const evalSessions = [];
+  const runtime = {
+    sendCDPMessage(payload) {
+      const request = JSON.parse(payload);
+      if (request.method === "Runtime.evaluate") {
+        evalSessions.push(request.sessionId);
+        queueMicrotask(() => {
+          runtime.onCDPMessage(
+            JSON.stringify({
+              id: request.id,
+              result: { result: { value: 1 } },
+            }),
+          );
+        });
+        return;
+      }
+      if (request.method === "Target.attachToTarget") {
+        const sid = `S-${request.params.targetId}`;
+        queueMicrotask(() => {
+          runtime.onCDPMessage(
+            JSON.stringify({ id: request.id, result: { sessionId: sid } }),
+          );
+        });
+        return;
+      }
+      if (
+        request.method === "Page.enable" &&
+        request.sessionId === "S-page-vanish"
+      ) {
+        queueMicrotask(() => {
+          runtime.onCDPMessage(
+            JSON.stringify({
+              method: "Target.detachedFromTarget",
+              params: {
+                sessionId: "S-page-vanish",
+                targetId: "page-vanish",
+              },
+            }),
+          );
+          runtime.onCDPMessage(JSON.stringify({ id: request.id, result: {} }));
+        });
+        return;
+      }
+      if (request.method === "Target.getTargets") {
+        queueMicrotask(() => {
+          runtime.onCDPMessage(
+            JSON.stringify({
+              id: request.id,
+              result: {
+                targetInfos: [
+                  { targetId: "page-main", type: "page" },
+                  {
+                    targetId: "iframe-oopif",
+                    type: "iframe",
+                    parentFrameId: "page-main",
+                  },
+                ],
+              },
+            }),
+          );
+        });
+        return;
+      }
+      if (request.method === "Page.getFrameTree") {
+        const id =
+          request.sessionId === "S-iframe-oopif" ? "iframe-oopif" : "page-main";
+        queueMicrotask(() => {
+          runtime.onCDPMessage(
+            JSON.stringify({
+              id: request.id,
+              result: { frameTree: { frame: { id }, childFrames: [] } },
+            }),
+          );
+        });
+        return;
+      }
+      queueMicrotask(() => {
+        runtime.onCDPMessage(JSON.stringify({ id: request.id, result: {} }));
+      });
+    },
+  };
+  globalThis.ego = runtime;
+  try {
+    await assert.rejects(
+      () => ensureSession("page-vanish"),
+      /Session for target page-vanish was detached during setup/,
+    );
+
+    const pageSession = await ensureSession("page-main");
+    assert.equal(pageSession, "S-page-main");
+    await ensureFrameSessions("page-main");
+    await browserCdp("Runtime.evaluate", { expression: "1" });
+    assert.deepEqual(evalSessions, ["S-page-main"]);
   } finally {
     invalidateSession();
     if (previous === undefined) delete globalThis.ego;

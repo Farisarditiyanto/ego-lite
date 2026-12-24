@@ -995,13 +995,16 @@ export async function ensureSession(
   // the command it actually came for gets the rest of its budget.
   const setupWaitMs = Math.min(Math.max(1, timeoutMs), SESSION_SETUP_WAIT_MS);
   if (cached?.sessionId && Date.now() - cached.sessionAt < SESSION_TTL_MS) {
+    const sessionId = cached.sessionId;
     await Promise.all([
-      enablePageEvents(cached.sessionId, setupWaitMs),
-      enableNetworkTrackingForSession(cached.sessionId, false, setupWaitMs),
-      enableOopifAutoAttach(cached.sessionId, setupWaitMs),
+      enablePageEvents(sessionId, setupWaitMs),
+      enableNetworkTrackingForSession(sessionId, false, setupWaitMs),
+      enableOopifAutoAttach(sessionId, setupWaitMs),
     ]);
-    cached.sessionAt = Date.now();
-    return cached.sessionId;
+    if (cached.sessionId === sessionId) {
+      cached.sessionAt = Date.now();
+      return sessionId;
+    }
   }
 
   let targetId = requestedTargetId;
@@ -1021,7 +1024,9 @@ export async function ensureSession(
     targetId = active.targetId;
   }
 
-  defaultTargetId = targetId;
+  if (!requestedTargetId || !parentTargets.has(targetId)) {
+    defaultTargetId = targetId;
+  }
   const target = targetState(targetId);
   if (target.sessionInflight) {
     return abortableWait(target.sessionInflight);
@@ -1043,14 +1048,20 @@ export async function ensureSession(
         }
         registerSession(targetId, sessionId);
       }
-      enableEgoAutomation(target.sessionId);
+      const sessionId = target.sessionId;
+      enableEgoAutomation(sessionId);
       await Promise.all([
-        enablePageEvents(target.sessionId, setupWaitMs),
-        enableNetworkTrackingForSession(target.sessionId, false, setupWaitMs),
-        enableOopifAutoAttach(target.sessionId, setupWaitMs),
+        enablePageEvents(sessionId, setupWaitMs),
+        enableNetworkTrackingForSession(sessionId, false, setupWaitMs),
+        enableOopifAutoAttach(sessionId, setupWaitMs),
       ]);
+      if (target.sessionId !== sessionId) {
+        throw new Error(
+          `Session for target ${targetId} was detached during setup`,
+        );
+      }
       target.sessionAt = Date.now();
-      return target.sessionId;
+      return sessionId;
     } finally {
       target.sessionInflight = null;
     }
@@ -1230,6 +1241,7 @@ export async function ensureFrameSessions(
   ]);
   const vanishedTargetIds = new Set<string>();
   for (const info of descendants) {
+    registerTargetParent(info.targetId, nearestTargetParent(info));
     let sessionId: string;
     try {
       sessionId = await ensureSession(info.targetId, remaining());
@@ -1245,7 +1257,6 @@ export async function ensureFrameSessions(
       clearTargetSessionTree(info.targetId, { remove: true });
       continue;
     }
-    registerTargetParent(info.targetId, nearestTargetParent(info));
     sessionByTarget.set(info.targetId, sessionId);
   }
 
@@ -2051,13 +2062,22 @@ function handleMessage(message) {
     data.method === "Target.detachedFromTarget" ||
     data.method === "Target.targetDestroyed"
   ) {
+    const detachedSessionId =
+      data.method === "Target.detachedFromTarget"
+        ? data.params?.sessionId
+        : undefined;
     const targetId =
+      (detachedSessionId ? sessionTargets.get(detachedSessionId) : undefined) ||
       data.params?.targetId ||
       data.params?.targetInfo?.targetId ||
       (data.params?.sessionId
         ? sessionTargets.get(data.params.sessionId)
         : undefined);
-    if (targetId) {
+    if (
+      targetId &&
+      (!detachedSessionId ||
+        targetStates.get(targetId)?.sessionId === detachedSessionId)
+    ) {
       clearTargetSessionTree(targetId, {
         remove: data.method === "Target.targetDestroyed",
       });
